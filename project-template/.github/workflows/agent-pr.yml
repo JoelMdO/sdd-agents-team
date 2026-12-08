@@ -1,0 +1,254 @@
+# Checks and visual report for every pull request (sdd-agents-team v4).
+#
+# On every push to a pull request:
+#   checks        lint, typecheck, tests (against a throwaway Neon branch), production build
+#   e2e           waits for the Vercel preview, runs Playwright on it (Chromium on drafts,
+#                 all configured browsers once the PR is marked ready for review)
+#   architecture  fails until the change's design.json says the admin approved the architecture
+#   report        posts or updates ONE comment with the visual report (Mermaid diagrams,
+#                 where it changed, tests, security, timeline, to-do) and uploads report.html
+# When the pull request closes, the Neon branch is deleted.
+#
+# One-time setup by the admin (see sdd-agents-team README, "Set up CI"):
+#   secret   ENV_TEST_FILE                    the whole content of .env.test
+#   secret   NEON_API_KEY                     Neon API key
+#   secret   VERCEL_AUTOMATION_BYPASS_SECRET  only if Vercel Deployment Protection is on
+#   variable NEON_PROJECT_ID                  Neon project id
+# Without the Neon settings, tests use the DATABASE_URL from ENV_TEST_FILE instead.
+# No Vercel previews: set variable E2E_MODE=off (the e2e job is then skipped, not failed).
+# Edit the commands below to match the project's CLAUDE.md.
+name: Agent PR
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+
+concurrency:
+  group: agent-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event.action != 'closed' }}
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  deployments: read
+
+env:
+  NODE_VERSION: "22"
+  INSTALL: pnpm install --frozen-lockfile
+  LINT: pnpm lint
+  TYPECHECK: pnpm exec tsc --noEmit
+  # Must write JUnit XML into reports/junit/ so the report can count tests per requirement.
+  TEST: pnpm exec vitest run --reporter=default --reporter=junit --outputFile.junit=reports/junit/vitest.xml
+  MIGRATE: pnpm exec drizzle-kit migrate
+  BUILD: pnpm build
+  E2E: pnpm exec playwright test --reporter=list,junit
+  DB_VAR: DATABASE_URL          # the variable in .env.test that holds the database URL
+  NEON_BRANCH: ci/pr-${{ github.event.pull_request.number }}
+
+jobs:
+  checks:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      lint: ${{ steps.lint.outcome }}
+      typecheck: ${{ steps.typecheck.outcome }}
+      migrate: ${{ steps.migrate.outcome }}
+      tests: ${{ steps.tests.outcome }}
+      build: ${{ steps.build.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: pnpm }
+      - run: ${{ env.INSTALL }}
+
+      - name: Create Neon branch for this pull request
+        id: neon
+        if: vars.NEON_PROJECT_ID != ''
+        uses: neondatabase/create-branch-action@v6
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          branch_name: ${{ env.NEON_BRANCH }}
+          api_key: ${{ secrets.NEON_API_KEY }}
+
+      - name: Write .env.test (never printed)
+        env:
+          ENV_TEST_FILE: ${{ secrets.ENV_TEST_FILE }}
+          NEON_URL: ${{ steps.neon.outputs.db_url }}
+        run: |
+          if [ -z "$ENV_TEST_FILE" ]; then echo "::warning::ENV_TEST_FILE secret is missing; tests that need services will fail"; fi
+          umask 077
+          printf '%s\n' "$ENV_TEST_FILE" > .env.test
+          if [ -n "$NEON_URL" ]; then
+            grep -v "^${DB_VAR}=" .env.test > .env.test.tmp || true
+            printf '%s=%s\n' "$DB_VAR" "$NEON_URL" >> .env.test.tmp
+            mv .env.test.tmp .env.test
+          fi
+          mkdir -p reports/junit
+
+      - id: lint
+        continue-on-error: true
+        run: ${{ env.LINT }}
+      - id: typecheck
+        continue-on-error: true
+        run: ${{ env.TYPECHECK }}
+      - id: migrate
+        name: Migrate the Neon branch (never production)
+        if: steps.neon.outcome == 'success'
+        continue-on-error: true
+        run: .claude/scripts/with-test-env.sh $MIGRATE
+      - id: tests
+        continue-on-error: true
+        run: |
+          set +e
+          .claude/scripts/with-test-env.sh $TEST
+          status=$?
+          # with-test-env.sh runs in a mirror folder: bring the JUnit files back, pass or fail
+          mirror="${TMPDIR:-/tmp}/claude-testenv/$(basename "$PWD")"
+          cp "$mirror"/reports/junit/*.xml reports/junit/ 2>/dev/null
+          exit $status
+      - id: build
+        continue-on-error: true
+        run: .claude/scripts/with-test-env.sh $BUILD
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: junit-checks, path: reports/junit/, if-no-files-found: ignore }
+      - name: Fail if any check failed
+        if: steps.lint.outcome == 'failure' || steps.typecheck.outcome == 'failure' || steps.migrate.outcome == 'failure' || steps.tests.outcome == 'failure' || steps.build.outcome == 'failure'
+        run: exit 1
+      - if: always()
+        run: rm -f .env.test
+
+  e2e:
+    # Projects without Vercel previews: set the repository variable E2E_MODE=off.
+    if: github.event.action != 'closed' && vars.E2E_MODE != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      url: ${{ steps.preview.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the Vercel preview of this commit
+        id: preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for i in $(seq 1 60); do
+            for id in $(gh api "repos/$GITHUB_REPOSITORY/deployments?sha=$SHA&per_page=20" --jq '.[] | select(.environment | test("preview"; "i")) | .id'); do
+              url=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" --jq '[.[] | select(.state=="success")][0].environment_url // empty')
+              if [ -n "$url" ]; then echo "url=$url" >> "$GITHUB_OUTPUT"; echo "Preview: $url"; exit 0; fi
+            done
+            sleep 15
+          done
+          echo "::error::No successful Vercel preview for this commit after 15 minutes, so the browser tests could not run. Check the Vercel deployment."
+          exit 1
+      - uses: pnpm/action-setup@v4
+        if: steps.preview.outputs.url != ''
+      - uses: actions/setup-node@v4
+        if: steps.preview.outputs.url != ''
+        with: { node-version: "${{ env.NODE_VERSION }}", cache: pnpm }
+      - if: steps.preview.outputs.url != ''
+        run: ${{ env.INSTALL }} && pnpm exec playwright install --with-deps
+      - name: Browser tests on the preview
+        id: run
+        if: steps.preview.outputs.url != ''
+        env:
+          BASE_URL: ${{ steps.preview.outputs.url }}
+          PLAYWRIGHT_BASE_URL: ${{ steps.preview.outputs.url }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          PLAYWRIGHT_JUNIT_OUTPUT_NAME: reports/junit/e2e.xml
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          mkdir -p reports/junit
+          # Drafts: Chromium only, for speed. Ready for review: every browser project in playwright.config.
+          if [ "$DRAFT" = "true" ]; then $E2E --project=chromium; else $E2E; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: junit-e2e, path: reports/junit/, if-no-files-found: ignore }
+
+  architecture:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Architecture approved by the admin
+        env:
+          BASE: origin/${{ github.event.pull_request.base.ref }}
+        run: |
+          f=$(git diff --name-only "$BASE...HEAD" | grep -E '^changes/[^/]+/design\.json$' | tail -1 || true)
+          if [ -z "$f" ]; then echo "No design.json changed on this branch: nothing to approve (trivial change)."; exit 0; fi
+          python3 - "$f" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          ap = d.get("approval") or {}
+          if d.get("route") in ("trivial", "review"):
+              print(f"Route {d['route']}: no architecture approval needed."); sys.exit(0)
+          pend = [c for c in d.get("changes_after_approval", []) if not c.get("approved_by")]
+          if ap.get("status") != "approved":
+              sys.exit(f"Architecture in {sys.argv[1]} is not approved yet (status: {ap.get('status') or 'none'}).")
+          if pend:
+              sys.exit(f"{len(pend)} change(s) made after the approval still need the admin's OK.")
+          print(f"Approved by {ap.get('by')} on {ap.get('at')}.")
+          PY
+
+  report:
+    if: always() && github.event.action != 'closed'
+    needs: [checks, e2e, architecture]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, ref: "${{ github.event.pull_request.head.sha }}" }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "junit-*", path: reports/junit, merge-multiple: true }
+        continue-on-error: true
+      - name: Build the visual report
+        env:
+          BASE: origin/${{ github.event.pull_request.base.ref }}
+          PR: ${{ github.event.pull_request.number }}
+          URL: ${{ needs.e2e.outputs.url }}
+        run: |
+          python3 .claude/scripts/pr-report.py --base "$BASE" --pr "$PR" --preview-url "$URL" \
+            --junit 'reports/junit/**/*.xml' \
+            --check "lint=${{ needs.checks.outputs.lint }}" \
+            --check "typecheck=${{ needs.checks.outputs.typecheck }}" \
+            --check "migration on Neon branch=${{ needs.checks.outputs.migrate || 'skipped' }}" \
+            --check "tests=${{ needs.checks.outputs.tests }}" \
+            --check "build=${{ needs.checks.outputs.build }}" \
+            --check "browser tests=${{ needs.e2e.result }}" \
+            --check "architecture approved=${{ needs.architecture.result }}" \
+            --md report.md --html report.html
+      - uses: actions/upload-artifact@v4
+        with: { name: visual-report, path: report.html }
+      - name: Post or update the report comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          python3 - <<'PY'
+          import json
+          body = open("report.md").read()
+          if len(body) > 64000:
+              body = body[:63000] + "\n\n</details>\n\n_Report cut to fit GitHub's limit: download visual-report from this run for all of it._"
+          json.dump({"body": body}, open("body.json", "w"))
+          PY
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --jq '[.[] | select(.body | startswith("<!-- agent-pr-report -->"))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" --input body.json >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --input body.json >/dev/null
+          fi
+          echo "Report posted on PR #$PR"
+
+  cleanup:
+    if: github.event.action == 'closed' && vars.NEON_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: neondatabase/delete-branch-action@v3
+        with:
+          project_id: ${{ vars.NEON_PROJECT_ID }}
+          branch: ${{ env.NEON_BRANCH }}
+          api_key: ${{ secrets.NEON_API_KEY }}

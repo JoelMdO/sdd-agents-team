@@ -1,0 +1,4 @@
+.DS_Store
+.env*
+!templates/env.test.example
+__pycache__/

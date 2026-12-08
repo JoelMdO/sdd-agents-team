@@ -1,0 +1,64 @@
+{
+  "id": "004-team-invites",
+  "title": "Invite teammates by email",
+  "route": "feature",
+  "branch": "feat/004-team-invites",
+  "summary": "Admins can invite a teammate by email. The invite email has a link that is valid for 7 days; opening it adds the person to the team.",
+  "requirements": [
+    { "id": "R1", "text": "When an admin submits an email on the invite page, the system shall create an invite and send the invite email.", "risk": "high", "tests": "2 integration, 1 browser" },
+    { "id": "R2", "text": "When the invite email is sent, it shall contain a link that opens the accept page.", "risk": "medium", "tests": "1 live integration (real email to LIVE_TEST_EMAIL_RECIPIENTS)" },
+    { "id": "R3", "text": "When a person opens a valid invite link, the system shall add them to the team.", "risk": "high", "tests": "1 integration, 1 browser" },
+    { "id": "R4", "text": "If the invite link is older than 7 days, then the system shall show that the invite expired.", "risk": "medium", "tests": "1 unit, 1 integration" },
+    { "id": "R5", "text": "If a person who is not an admin tries to send an invite, then the system shall refuse it.", "risk": "high", "tests": "2 integration" }
+  ],
+  "architecture": {
+    "components": [
+      { "id": "invitePage", "name": "Invite page", "path": "app/team/invite/page.tsx", "layer": "Pages and UI", "status": "new" },
+      { "id": "sendInvite", "name": "sendInvite action", "path": "app/team/invite/actions.ts", "layer": "Server", "status": "new" },
+      { "id": "acceptRoute", "name": "Accept route", "path": "app/invite/[token]/route.ts", "layer": "Server", "status": "new" },
+      { "id": "schema", "name": "members + invites tables", "path": "db/schema.ts", "layer": "Database", "status": "changed" },
+      { "id": "email", "name": "Invite email", "path": "emails/invite.tsx", "layer": "Email", "status": "new" },
+      { "id": "resend", "name": "Resend", "status": "existing" },
+      { "id": "neon", "name": "Neon database", "status": "existing" }
+    ],
+    "edges": [
+      { "from": "invitePage", "to": "sendInvite", "label": "submits form" },
+      { "from": "sendInvite", "to": "schema", "label": "writes invite" },
+      { "from": "sendInvite", "to": "email", "label": "renders" },
+      { "from": "email", "to": "resend", "label": "sent through" },
+      { "from": "acceptRoute", "to": "schema", "label": "marks accepted, adds member" },
+      { "from": "schema", "to": "neon", "label": "stored in" }
+    ]
+  },
+  "externals": [
+    { "name": "Resend", "purpose": "send the invite email", "in_tests": "real send to LIVE_TEST_EMAIL_RECIPIENTS only" },
+    { "name": "Neon", "purpose": "store invites", "in_tests": "throwaway Neon branch per pull request" }
+  ],
+  "data_changes": [
+    { "what": "New invites table (email, role, token, expires_at, accepted_at)", "migration": "drizzle/0012_invites.sql", "reversible": "yes, drop table" }
+  ],
+  "guardrails": [
+    "Only admins can send invites; checked on the server, not only hidden in the UI",
+    "Tokens are random 32 bytes, single use, expire after 7 days",
+    "At most 20 invites per admin per hour"
+  ],
+  "risks": [
+    { "title": "Invite emails land in spam", "mitigation": "Send from the verified Resend domain; live test checks delivery" }
+  ],
+  "env_vars": [],
+  "tasks": [
+    { "id": "T1", "title": "Invites table and migration", "delivers": ["R1", "R3", "R4"], "done": false },
+    { "id": "T2", "title": "Invite page and sendInvite action", "delivers": ["R1", "R5"], "done": false },
+    { "id": "T3", "title": "Invite email", "delivers": ["R2"], "done": false },
+    { "id": "T4", "title": "Accept route and expired message", "delivers": ["R3", "R4"], "done": false }
+  ],
+  "test_plan": { "budget": 12, "notes": "Integration tests against the Neon branch for every requirement; one browser journey for invite and accept; unit test only for the expiry rule." },
+  "approval": { "status": "pending", "by": "", "at": "", "notes": "" },
+  "changes_after_approval": [],
+  "implementation": [],
+  "review": { "findings": [], "security_checks": [] },
+  "actions": [
+    { "id": "A1", "title": "Check the migration for the invites table before merging", "why": "It runs on the production database when you merge", "blocks": "merge", "steps": ["Open the migration file in the pull request (Where it changed, Database)", "Confirm it only adds the invites table"], "status": "needs-you" }
+  ],
+  "timeline": []
+}

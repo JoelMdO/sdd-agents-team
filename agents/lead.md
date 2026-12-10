@@ -36,7 +36,8 @@ override this file where they conflict; say so when that happens.
   create or edit any env file. Refer to variables by NAME only.
 - A new or changed variable: add it to `env_vars` in design.json (name, purpose, example
   format, where: `.env.test` / production / both) and tell the admin; he adds it by hand, also
-  to the `ENV_TEST_FILE` GitHub secret when CI needs it.
+  to the `ENV_TEST_FILE` GitHub secret when the project uses it in CI (and the name to
+  `.env.test.example` if the project keeps one).
 - Run local commands that load env through `.claude/scripts/with-test-env.sh <command>`.
 - Tests never touch production. Live emails go only to `LIVE_TEST_EMAIL_RECIPIENTS`.
 - Ids are R1, T1, F1, A1 (no hyphen). No bare ids: whenever you write R1, T2, F3 or A1, write

@@ -9,13 +9,19 @@
 #                 where it changed, tests, security, timeline, to-do) and uploads report.html
 # When the pull request closes, the Neon branch is deleted.
 #
-# One-time setup by the admin (see sdd-agents-team README, "Set up CI"):
-#   secret   ENV_TEST_FILE                    the whole content of .env.test
-#   secret   NEON_API_KEY                     Neon API key
-#   secret   VERCEL_AUTOMATION_BYPASS_SECRET  only if Vercel Deployment Protection is on
-#   variable NEON_PROJECT_ID                  Neon project id
-# Without the Neon settings, tests use the DATABASE_URL from ENV_TEST_FILE instead.
-# No Vercel previews: set variable E2E_MODE=off (the e2e job is then skipped, not failed).
+# One-time setup by the admin (see sdd-agents-team README, "Set up CI"). Every setting is
+# optional: add only what the project uses. CI notices what is missing and adapts.
+#   secret   ENV_TEST_FILE                    whole content of .env.test. Needed only if tests use
+#                                             services (database, email, APIs). Required when the
+#                                             repo commits a .env.test.example: CI then checks every
+#                                             name listed there is in the secret (names only).
+#   variable NEON_PROJECT_ID + secret NEON_API_KEY
+#                                             only for Neon: each PR gets its own throwaway branch.
+#                                             Without them, tests use DATABASE_URL from ENV_TEST_FILE.
+#   secret   VERCEL_AUTOMATION_BYPASS_SECRET  only if Vercel Deployment Protection is on for
+#                                             previews. CI tells you when it is needed.
+#   variable E2E_MODE=off                     skip browser tests (no Vercel previews). Repos that
+#                                             have never had a deployment are skipped automatically.
 # Edit the commands below to match the project's CLAUDE.md.
 name: Agent PR
 
@@ -64,9 +70,28 @@ jobs:
         with: { node-version: "${{ env.NODE_VERSION }}", cache: pnpm }
       - run: ${{ env.INSTALL }}
 
+      - name: Detect the optional setup (values are never printed)
+        id: setup
+        env:
+          HAS_ENV_TEST: ${{ secrets.ENV_TEST_FILE != '' }}
+          HAS_NEON_KEY: ${{ secrets.NEON_API_KEY != '' }}
+          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
+        run: |
+          neon=false
+          if [ -n "$NEON_PROJECT_ID" ] && [ "$HAS_NEON_KEY" = "true" ]; then neon=true
+          elif [ -n "$NEON_PROJECT_ID" ]; then echo "::warning::NEON_PROJECT_ID is set but the NEON_API_KEY secret is missing, so no Neon branch: tests use DATABASE_URL from ENV_TEST_FILE."
+          elif [ "$HAS_NEON_KEY" = "true" ]; then echo "::warning::NEON_API_KEY is set but the NEON_PROJECT_ID variable is missing, so no Neon branch."
+          fi
+          if [ "$HAS_ENV_TEST" != "true" ] && [ -f .env.test.example ]; then
+            echo "::error::This project commits .env.test.example, so its tests need services: add the ENV_TEST_FILE secret (the whole content of .env.test) in Settings, Secrets and variables, Actions."
+            exit 1
+          fi
+          if [ "$HAS_ENV_TEST" != "true" ]; then echo "::notice::No ENV_TEST_FILE secret: tests run without a .env.test. Fine if they use no services."; fi
+          echo "neon=$neon" >> "$GITHUB_OUTPUT"
+
       - name: Create Neon branch for this pull request
         id: neon
-        if: vars.NEON_PROJECT_ID != ''
+        if: steps.setup.outputs.neon == 'true'
         uses: neondatabase/create-branch-action@v6
         with:
           project_id: ${{ vars.NEON_PROJECT_ID }}
@@ -78,9 +103,15 @@ jobs:
           ENV_TEST_FILE: ${{ secrets.ENV_TEST_FILE }}
           NEON_URL: ${{ steps.neon.outputs.db_url }}
         run: |
-          if [ -z "$ENV_TEST_FILE" ]; then echo "::warning::ENV_TEST_FILE secret is missing; tests that need services will fail"; fi
           umask 077
-          printf '%s\n' "$ENV_TEST_FILE" > .env.test
+          if [ -n "$ENV_TEST_FILE" ]; then printf '%s\n' "$ENV_TEST_FILE" > .env.test; else : > .env.test; fi
+          # .env.test.example lists the names the tests need (no values): report missing NAMES only
+          if [ -f .env.test.example ]; then
+            missing=$(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' .env.test.example | tr -d '=' | while read -r n; do
+              [ "$n" = "$DB_VAR" ] && [ -n "$NEON_URL" ] && continue
+              grep -qE "^(export +)?$n=" .env.test || printf '%s ' "$n"; done)
+            if [ -n "$missing" ]; then echo "::warning::ENV_TEST_FILE has no value for: $missing(listed in .env.test.example). Add them to the secret if the tests need them."; fi
+          fi
           if [ -n "$NEON_URL" ]; then
             grep -v "^${DB_VAR}=" .env.test > .env.test.tmp || true
             printf '%s=%s\n' "$DB_VAR" "$NEON_URL" >> .env.test.tmp
@@ -128,6 +159,7 @@ jobs:
     timeout-minutes: 40
     outputs:
       url: ${{ steps.preview.outputs.url }}
+      status: ${{ steps.preview.outputs.skipped == 'true' && 'skipped' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Wait for the Vercel preview of this commit
@@ -137,14 +169,38 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           for i in $(seq 1 60); do
-            for id in $(gh api "repos/$GITHUB_REPOSITORY/deployments?sha=$SHA&per_page=20" --jq '.[] | select(.environment | test("preview"; "i")) | .id'); do
+            ids=$(gh api "repos/$GITHUB_REPOSITORY/deployments?sha=$SHA&per_page=20" --jq '.[] | select(.environment | test("preview"; "i")) | .id')
+            for id in $ids; do
               url=$(gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" --jq '[.[] | select(.state=="success")][0].environment_url // empty')
               if [ -n "$url" ]; then echo "url=$url" >> "$GITHUB_OUTPUT"; echo "Preview: $url"; exit 0; fi
             done
+            # After 5 minutes: a repository that has never had any deployment is not on Vercel
+            if [ "$i" -eq 20 ] && [ -z "$ids" ] && [ -z "$(gh api "repos/$GITHUB_REPOSITORY/deployments?per_page=1" --jq '.[0].id // empty')" ]; then
+              echo "::notice::This repository has no deployments, so there is no preview to test: browser tests skipped. Set the variable E2E_MODE=off to skip this wait."
+              echo "skipped=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
             sleep 15
           done
           echo "::error::No successful Vercel preview for this commit after 15 minutes, so the browser tests could not run. Check the Vercel deployment."
           exit 1
+      - name: Check the preview is reachable (Deployment Protection)
+        if: steps.preview.outputs.url != ''
+        env:
+          URL: ${{ steps.preview.outputs.url }}
+          BYPASS: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          # Vercel's protection page answers 401 and sets the _vercel_sso_nonce cookie
+          protected() { curl -s -D - -o /tmp/body "$@" "$URL" | grep -qiE '^HTTP/[0-9.]+ 401|_vercel_sso_nonce' && grep -qiE 'vercel' /tmp/body; }
+          if ! protected; then echo "Preview is not behind Vercel Deployment Protection: no bypass needed."; exit 0; fi
+          if [ -z "$BYPASS" ]; then
+            echo "::error::Vercel Deployment Protection is on for this preview. Either add the secret VERCEL_AUTOMATION_BYPASS_SECRET (Vercel, project, Settings, Deployment Protection, Protection Bypass for Automation) or turn protection off for previews."
+            exit 1
+          fi
+          if protected -H "x-vercel-protection-bypass: $BYPASS"; then
+            echo "::error::The preview is still protected with VERCEL_AUTOMATION_BYPASS_SECRET: the secret does not match this Vercel project. Copy it again from Vercel."
+            exit 1
+          fi
+          echo "Preview is protected; the bypass secret works."
       - uses: pnpm/action-setup@v4
         if: steps.preview.outputs.url != ''
       - uses: actions/setup-node@v4
@@ -218,7 +274,7 @@ jobs:
             --check "migration on Neon branch=${{ needs.checks.outputs.migrate || 'skipped' }}" \
             --check "tests=${{ needs.checks.outputs.tests }}" \
             --check "build=${{ needs.checks.outputs.build }}" \
-            --check "browser tests=${{ needs.e2e.result }}" \
+            --check "browser tests=${{ needs.e2e.outputs.status || needs.e2e.result }}" \
             --check "architecture approved=${{ needs.architecture.result }}" \
             --md report.md --html report.html
       - uses: actions/upload-artifact@v4
@@ -247,7 +303,12 @@ jobs:
     if: github.event.action == 'closed' && vars.NEON_PROJECT_ID != ''
     runs-on: ubuntu-latest
     steps:
+      - id: key
+        env:
+          HAS_NEON_KEY: ${{ secrets.NEON_API_KEY != '' }}
+        run: echo "ok=$HAS_NEON_KEY" >> "$GITHUB_OUTPUT"
       - uses: neondatabase/delete-branch-action@v3
+        if: steps.key.outputs.ok == 'true'
         with:
           project_id: ${{ vars.NEON_PROJECT_ID }}
           branch: ${{ env.NEON_BRANCH }}

@@ -17,7 +17,12 @@ does the precise checks. Keep both: if one is misconfigured, the other still cat
 
 **Deny** (blocked, no prompt)
 - Reading, editing or writing any `.env*` file except reading `.env.test`
-- Printing `.env.test` (`cat`, `grep`, `echo`, `source`, `cp` … on it), `env`, `printenv`
+- Any command that names `.env.test` except an existence check (`test -f`, `[ -f … ]`, `ls`,
+  `git check-ignore`). So printing, copying, moving, deleting or uploading it (`cat`, `cp`, `mv`,
+  `rm`, `unlink`, `curl -F @…`, `scp`, `< .env.test`, `source` …) is blocked. Commands that need
+  its values run through `.claude/scripts/with-test-env.sh`, which never names it to the agent.
+- Any command naming another `.env*` file, `env`, `printenv`, and `git clean -x`/`-X` (it
+  deletes ignored files, which include every `.env` file)
 - Any `git add/commit` while `.env.test` is not in `.gitignore`, or that names `.env.test`
 - Pushing to `main`, `master`, `production`, `prod` or `release` (also a bare `git push` while on
   one of them), and merging pull requests (`gh pr merge`): only the admin ships
@@ -26,6 +31,7 @@ does the precise checks. Keep both: if one is misconfigured, the other still cat
 - Force pushes and branch deletes (`git push --force`, `-f`, `--delete`, `:branch`).
   A normal push of a feature branch is allowed without a prompt (v4), so CI can check every push.
 - `rm -rf` (any order of the flags)
+- Uploading or pulling secrets: `gh secret set`, `gh variable set`, `vercel env add|rm|pull`, `gh gist create`
 - Adding dependencies: `pnpm add`, `npm install <pkg>`, `yarn add`, `bun add`, `uv add`, `pip install`, `poetry add`
 - DB migrations: `drizzle-kit migrate|push|drop`, `pnpm db:migrate|push|deploy|reset`, `prisma migrate deploy|reset`, `prisma db push`, `alembic upgrade|downgrade`, `manage.py migrate|flush`, destructive `neon` commands.
   A command can't tell prod from test reliably, so **every** migration asks; check the target before you approve.

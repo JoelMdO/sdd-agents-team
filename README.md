@@ -71,15 +71,24 @@ or start the session as the Lead: `claude --agent lead`.
    },
    ```
    and keep a project named `chromium` (drafts run only that one).
-4. **You add these in GitHub** (repository → Settings → Secrets and variables → Actions):
-   - Secret `ENV_TEST_FILE`: paste the whole content of your `.env.test`.
-   - Secret `NEON_API_KEY`: Neon console → Account settings → API keys → Create.
-   - Variable `NEON_PROJECT_ID`: Neon console → your project → Settings → Project ID.
-   - Secret `VERCEL_AUTOMATION_BYPASS_SECRET` (only if Vercel Deployment Protection is on):
-     Vercel → project → Settings → Deployment Protection → Protection Bypass for Automation.
-   Each PR gets its own Neon branch `ci/pr-<number>` from your default branch, deleted when the PR
-   closes. Make sure Vercel **preview** deployments use a test or Neon preview database, never
-   production (Neon's Vercel integration does this per preview).
+4. **You add in GitHub only what the project uses** (repository → Settings → Secrets and
+   variables → Actions). Nothing here is mandatory: CI checks what is set, adapts, and says in
+   the run what is missing and why.
+
+   | Setting | Add it when | Where to get it |
+   |---------|-------------|-----------------|
+   | Secret `ENV_TEST_FILE` | Tests use services (database, email, APIs). Required if the repo commits `.env.test.example` | Paste the whole content of your `.env.test` |
+   | Variable `NEON_PROJECT_ID` + secret `NEON_API_KEY` | The database is Neon and you want a throwaway branch per PR (add both) | Neon console → project → Settings → Project ID; Account settings → API keys → Create |
+   | Secret `VERCEL_AUTOMATION_BYPASS_SECRET` | Vercel Deployment Protection is on for previews. CI fails with a clear message if it is needed and missing | Vercel → project → Settings → Deployment Protection → Protection Bypass for Automation |
+   | Variable `E2E_MODE=off` | No Vercel previews (skips browser tests). A repo that has never had a deployment is skipped automatically after 5 minutes | – |
+
+   - **`.env.test.example`** (optional): commit it with the variable NAMES your tests need and
+     no values. CI then requires `ENV_TEST_FILE` and warns which names are missing from it (names
+     only, never values). Without it and without the secret, tests run with an empty `.env.test`.
+   - **Neon**: each PR gets its own Neon branch `ci/pr-<number>` from your default branch, deleted
+     when the PR closes. Without Neon, tests use `DATABASE_URL` from `ENV_TEST_FILE`.
+   - Make sure Vercel **preview** deployments use a test or Neon preview database, never
+     production (Neon's Vercel integration does this per preview).
 5. **Branch protection** (Settings → Branches → add rule for `main`): require a pull request
    before merging, require status checks `checks`, `architecture` and `e2e` to pass. Do not
    require approvals: you open the PRs from your own account and GitHub does not let an author

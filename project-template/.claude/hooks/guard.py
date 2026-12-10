@@ -8,7 +8,8 @@ Reads the tool call as JSON on stdin and answers with a decision:
 
 Rules (edit the lists below to change them; see docs/HOOKS.md):
   1. .env files: only .env.test may be read. Every other .env* is denied for reading,
-     editing and printing. .env.test itself may never be edited or printed by a command.
+     editing, printing, copying, deleting and uploading. A command may name .env.test only to
+     check it exists (test -f, ls, git check-ignore); git clean -x is denied.
   2. Commands that dump the environment (env, printenv, set, export -p) are denied.
   3. Risky commands ask for your OK: force pushes, rm -rf, adding dependencies, DB migrations.
   4. Only the admin ships: pushing to main/master/production and merging pull requests are
@@ -31,6 +32,7 @@ ASK_RULES = [
     (r"\balembic\s+(upgrade|downgrade)\b", "DB migration: confirm the target is NOT production"),
     (r"\bmanage\.py\s+(migrate|flush)\b", "DB migration: confirm the target is NOT production"),
     (r"\bneon\s+.*\b(delete|reset)\b", "Neon destructive command needs your OK"),
+    (r"\b(gh\s+(secret|variable)\s+set|vercel\s+env\s+(add|rm|pull)|gh\s+gist\s+create)\b", "uploading or pulling secrets needs your OK"),
 ]
 
 # --- 4. only the admin ships ----------------------------------------------------------
@@ -102,8 +104,13 @@ def current_branch():
 
 # --- 2. commands that print the environment ----------------------------------------
 DUMP_ENV = re.compile(r"(^|[;&|(]\s*)(env|printenv|set|export\s+-p)(\s*($|[;&|)])|\s+\w+\s*($|[;&|)]))")
-# commands that would print a file's contents
-PRINTERS = r"\b(cat|less|more|head|tail|bat|nl|tac|strings|xxd|od|grep|rg|awk|sed|cut|sort|uniq|diff|cp|mv|tee|source|echo|printf|base64|openssl|curl|scp|rsync)"
+
+# The only ways a command may name .env.test: existence checks. Everything else is denied.
+_P = r"""(?:"|')?(?:[\w./-]*/)?\.env\.test(?:"|')?"""
+SAFE_ENV_TEST_USE = re.compile(
+    r"(\btest\s+-[efrs]\s+" + _P + r"|\[\[?\s+-[efrs]\s+" + _P + r"\s+\]\]?"
+    r"|\bls(\s+-[a-zA-Z]+)*\s+" + _P + r"(?=\s*($|[;&|)]))"
+    r"|\bgit\s+check-ignore(\s+-[a-zA-Z]+)*\s+" + _P + r")")
 
 ENV_TOKEN = re.compile(r"(?<![\w.-])((?:[\w./-]*/)?\.env(?:\.[\w.-]+)?)(?![\w-])")
 
@@ -159,10 +166,11 @@ def main():
     for tok in ENV_TOKEN.findall(cmd):
         name = basename(tok)
         if name == ALLOWED_ENV:
-            if (re.search(PRINTERS + r"\b[^|;&]*" + re.escape(tok), cmd)
-                    or re.search(r">\s*" + re.escape(tok), cmd)
-                    or re.search(r"(^|[;&|]\s*)\.\s+" + re.escape(tok), cmd)):
-                decide("deny", ".env.test may be used but never printed, copied or edited by a command. Use .claude/scripts/with-test-env.sh to run commands with it.")
+            # Allow-list: a command may only CHECK that .env.test exists or is ignored. Anything
+            # else that names it (print, copy, move, delete, upload, source, redirect) is denied.
+            rest = SAFE_ENV_TEST_USE.sub(" ", cmd)
+            if ENV_TOKEN.search(rest) and any(basename(t) == ALLOWED_ENV for t in ENV_TOKEN.findall(rest)):
+                decide("deny", ".env.test may be used but never printed, copied, moved, deleted or uploaded by a command. Use .claude/scripts/with-test-env.sh to run commands with it; only existence checks (test -f, ls, git check-ignore) may name it.")
             continue
         decide("deny", f"{name} is off limits. Only .env.test may be used, through .claude/scripts/with-test-env.sh.")
 
@@ -176,6 +184,10 @@ def main():
             r = subprocess.run(["git", "-C", root, "check-ignore", "-q", ALLOWED_ENV])
             if r.returncode != 0:
                 decide("deny", ".env.test is not in .gitignore, so this git command could commit it. Ask the admin to add it to .gitignore first.")
+
+    # 1c. git clean -x / -X deletes ignored files, which include every .env file
+    if re.search(r"\bgit\s+clean\b[^;&|]*\s-[a-zA-Z]*[xX]", cmd):
+        decide("deny", "git clean -x/-X would delete ignored files, including .env files. Clean specific paths instead.")
 
     # 2. environment dumps
     if DUMP_ENV.search(cmd.strip()):
